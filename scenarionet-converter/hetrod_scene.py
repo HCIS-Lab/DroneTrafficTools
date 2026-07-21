@@ -274,7 +274,8 @@ osm_cache = {}
 def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
     import xml.etree.ElementTree as ET
     from shapely.geometry import LineString, MultiLineString, Polygon
-    from shapely.ops import linemerge
+    from shapely.geometry.polygon import orient
+    from shapely.ops import linemerge, polygonize, unary_union
 
     tree = ET.parse(osm_file)
     root = tree.getroot()
@@ -296,6 +297,8 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
 
     relations = []
     lanelet_ways = set()
+    physical_boundary_types = {"wall", "curbstone", "fence", "road_border"}
+    building_boundary_way_ids = set()
     for rel in root.findall("relation"):
         rel_id = rel.attrib["id"]
         members = []
@@ -307,6 +310,16 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
             for m in members:
                 if m["type"] == "way" and m["role"] in ["left", "right"]:
                     lanelet_ways.add(m["ref"])
+        elif tags.get("type") == "multipolygon" and tags.get("subtype") == "building":
+            for m in members:
+                way = ways.get(m["ref"])
+                if (
+                    m["type"] == "way"
+                    and m["role"] == "outer"
+                    and way is not None
+                    and way["tags"].get("type") in physical_boundary_types
+                ):
+                    building_boundary_way_ids.add(m["ref"])
 
     def build_feature_from_way(way_id, wdata):
         osm_type = wdata["tags"].get("type", "line_thin")
@@ -353,23 +366,34 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
             continue
         feature = build_feature_from_way(way_id, ways[way_id])
         if feature is not None:
+            if way_id in building_boundary_way_ids:
+                feature["type"] = MetaDriveType.LINE_SOLID_SINGLE_WHITE
             map_features[way_id] = feature
 
-    # Also keep physical outer boundaries that only appear as multipolygon outers.
-    # In HetroD these often encode walls / curbstones / fences that visually enclose the road,
-    # but they are missed if we only preserve lanelet left/right members.
+    # Keep fragmented building walls available to lane topology and model map
+    # inputs, but represent them as ordinary road lines rather than road edges.
+    for way_id in sorted(building_boundary_way_ids):
+        if way_id in map_features:
+            continue
+        feature = build_feature_from_way(way_id, ways[way_id])
+        if feature is not None:
+            feature["type"] = MetaDriveType.LINE_SOLID_SINGLE_WHITE
+            map_features[way_id] = feature
+
+    # Preserve physical outer boundaries, except fragmented building walls.
+    # Building boundaries are reconstructed as complete, consistently oriented
+    # rings below so their valid side is unambiguous to WOSAC.
     boundary_outer_way_ids = set()
     for rel in relations:
         if rel["tags"].get("type") != "multipolygon":
             continue
-        for m in rel["members"]:
-            if m["type"] != "way" or m.get("role") != "outer":
+        for member in rel["members"]:
+            if member["type"] != "way" or member.get("role") != "outer":
                 continue
-            way_id = m["ref"]
-            if way_id not in ways:
+            way_id = member["ref"]
+            if way_id not in ways or way_id in building_boundary_way_ids:
                 continue
-            osm_type = ways[way_id]["tags"].get("type")
-            if osm_type in {"wall", "curbstone", "fence", "road_border"}:
+            if ways[way_id]["tags"].get("type") in physical_boundary_types:
                 boundary_outer_way_ids.add(way_id)
 
     for way_id in sorted(boundary_outer_way_ids):
@@ -379,28 +403,64 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
         if feature is not None:
             map_features[way_id] = feature
 
-    # Also keep standalone boundary-like ways that are not referenced by any relation.
-    # This captures isolated walls / curbstones / fences that still visually define drivable space.
-    relation_way_ids = set()
+    relation_way_ids = {
+        member["ref"]
+        for rel in relations
+        for member in rel["members"]
+        if member["type"] == "way"
+    }
+    for way_id, way in ways.items():
+        if way_id in relation_way_ids or way_id in map_features:
+            continue
+        if way["tags"].get("type") in physical_boundary_types:
+            feature = build_feature_from_way(way_id, way)
+            if feature is not None:
+                map_features[way_id] = feature
+
     for rel in relations:
-        for m in rel["members"]:
-            if m["type"] == "way":
-                relation_way_ids.add(m["ref"])
-
-    standalone_boundary_way_ids = set()
-    for way_id, wdata in ways.items():
-        if way_id in relation_way_ids:
+        if rel["tags"].get("type") != "multipolygon":
             continue
-        osm_type = wdata["tags"].get("type")
-        if osm_type in {"wall", "curbstone", "fence", "road_border"}:
-            standalone_boundary_way_ids.add(way_id)
-
-    for way_id in sorted(standalone_boundary_way_ids):
-        if way_id in map_features:
+        if rel["tags"].get("subtype") != "building":
             continue
-        feature = build_feature_from_way(way_id, ways[way_id])
-        if feature is not None:
-            map_features[way_id] = feature
+
+        outer_lines = []
+        for member in rel["members"]:
+            if member["type"] != "way" or member.get("role") != "outer":
+                continue
+            way = ways.get(member["ref"])
+            if way is None:
+                continue
+            coords = [nodes[node_id][:2] for node_id in way["nd_refs"] if node_id in nodes]
+            if len(coords) >= 2:
+                outer_lines.append(LineString(coords))
+        if not outer_lines:
+            continue
+
+        building_polygons = list(polygonize(unary_union(outer_lines)))
+        building_polygons.sort(
+            key=lambda polygon: (-polygon.area, polygon.bounds[0], polygon.bounds[1])
+        )
+        for polygon_index, polygon in enumerate(building_polygons):
+            # The valid traffic region is outside a building. Clockwise exterior
+            # rings put that exterior on the left side of the directed edge.
+            polygon = orient(polygon, sign=-1.0)
+            exterior = np.asarray(polygon.exterior.coords, dtype=np.float32)
+            if len(exterior) >= 3:
+                map_features[
+                    f"hetrod_building_boundary_{rel['id']}_{polygon_index}"
+                ] = {
+                    "type": MetaDriveType.BOUNDARY_LINE,
+                    "polyline": exterior,
+                }
+            for hole_index, interior in enumerate(polygon.interiors):
+                hole = np.asarray(interior.coords, dtype=np.float32)
+                if len(hole) >= 3:
+                    map_features[
+                        f"hetrod_building_hole_{rel['id']}_{polygon_index}_{hole_index}"
+                    ] = {
+                        "type": MetaDriveType.BOUNDARY_LINE,
+                        "polyline": hole,
+                    }
 
     lane_boundary_refs = {}
     for rel in relations:
