@@ -5,14 +5,18 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 
-HETROD_VALID_REGION_SCHEMA_VERSION = "1.2"
-HETROD_VALID_REGION_POLICY = "type-specific-v2-buffered"
+HETROD_VALID_REGION_SCHEMA_VERSION = "1.3"
+HETROD_VALID_REGION_POLICY = "type-specific-v3-pedestrian-transition-aware"
 HETROD_LENIENT_MIN_HOLE_AREA_M2 = 5.0
 HETROD_VALID_REGION_MARGIN_M = {
     "vehicle": 0.75,
     "cyclist": 0.75,
-    "pedestrian": 2.0,
+    "pedestrian_core": 0.75,
+    "pedestrian_crosswalk": 1.5,
+    "pedestrian_road": 0.0,
 }
+HETROD_PEDESTRIAN_CORRIDOR_MARGIN_M = 1.5
+HETROD_PEDESTRIAN_TRANSITION_TIME_SLACK_S = 1.0
 
 VEHICLE_REGION_SUBTYPES = frozenset(
     {
@@ -29,17 +33,25 @@ CYCLIST_ONLY_REGION_SUBTYPES = frozenset(
         "bike_lane",
     }
 )
-PEDESTRIAN_REGION_SUBTYPES = frozenset(
+PEDESTRIAN_CORE_REGION_SUBTYPES = frozenset(
     {
         "walkway",
-        "crosswalk",
         "footway",
         "pedestrian",
     }
 )
+PEDESTRIAN_CROSSWALK_REGION_SUBTYPES = frozenset({"crosswalk"})
 SHARED_LENIENT_REGION_SUBTYPES = frozenset({"freespace"})
 
 AGENT_REGION_TYPES = ("vehicle", "cyclist", "pedestrian")
+HETROD_VALID_REGION_KEYS = (
+    "vehicle",
+    "cyclist",
+    "pedestrian",
+    "pedestrian_core",
+    "pedestrian_crosswalk",
+    "pedestrian_road",
+)
 
 
 def normalize_lanelet_subtype(subtype: object) -> str:
@@ -56,7 +68,10 @@ def valid_agent_types_for_lanelet(subtype: object) -> tuple[str, ...]:
         valid_for.extend(("vehicle", "cyclist"))
     if normalized in CYCLIST_ONLY_REGION_SUBTYPES:
         valid_for.append("cyclist")
-    if normalized in PEDESTRIAN_REGION_SUBTYPES:
+    if normalized in (
+        PEDESTRIAN_CORE_REGION_SUBTYPES
+        | PEDESTRIAN_CROSSWALK_REGION_SUBTYPES
+    ):
         valid_for.append("pedestrian")
     if normalized in SHARED_LENIENT_REGION_SUBTYPES:
         valid_for.extend(AGENT_REGION_TYPES)
@@ -100,9 +115,29 @@ def region_definition() -> dict[str, object]:
         "cyclist_lanelet_subtypes": sorted(
             VEHICLE_REGION_SUBTYPES | CYCLIST_ONLY_REGION_SUBTYPES
         ),
-        "pedestrian_lanelet_subtypes": sorted(PEDESTRIAN_REGION_SUBTYPES),
+        "pedestrian_lanelet_subtypes": sorted(
+            PEDESTRIAN_CORE_REGION_SUBTYPES
+            | PEDESTRIAN_CROSSWALK_REGION_SUBTYPES
+        ),
+        "pedestrian_core_lanelet_subtypes": sorted(
+            PEDESTRIAN_CORE_REGION_SUBTYPES
+        ),
+        "pedestrian_crosswalk_lanelet_subtypes": sorted(
+            PEDESTRIAN_CROSSWALK_REGION_SUBTYPES
+        ),
+        "pedestrian_road_transition_lanelet_subtypes": sorted(
+            VEHICLE_REGION_SUBTYPES
+        ),
         "shared_lenient_lanelet_subtypes": sorted(SHARED_LENIENT_REGION_SUBTYPES),
-        "crosswalk_is_pedestrian_valid": True,
+        "crosswalk_is_pedestrian_transition": True,
+        "map_unsupported_gt_policy": "exclude_and_report",
+        "pedestrian_transition_time_budget": "gt_transition_frames_plus_slack",
+        "pedestrian_transition_time_slack_s": (
+            HETROD_PEDESTRIAN_TRANSITION_TIME_SLACK_S
+        ),
+        "pedestrian_gt_road_corridor_margin_m": (
+            HETROD_PEDESTRIAN_CORRIDOR_MARGIN_M
+        ),
         "unknown_inference_rules": {
             "bicycle=no and one_way=no": "walkway",
             "one_way=yes and motorcycle=yes or speed_limit present": "road",
@@ -112,10 +147,11 @@ def region_definition() -> dict[str, object]:
             "holes": "list[float32[M,2]]",
         },
         "minimum_preserved_hole_area_m2": HETROD_LENIENT_MIN_HOLE_AREA_M2,
-        "boundary_margin_m_by_agent_type": dict(HETROD_VALID_REGION_MARGIN_M),
+        "boundary_margin_m_by_region": dict(HETROD_VALID_REGION_MARGIN_M),
         "boundary_margin_rationale": (
-            "Minimum validated type-specific margins yielding at least 90% "
-            "pedestrian GT center coverage in every represented validation location."
+            "Vehicle/cyclist and permanent pedestrian core use a 0.75 m "
+            "boundary allowance. Crosswalk and per-agent GT road transitions "
+            "use 1.5 m; unsupported GT frames are excluded and reported."
         ),
     }
 

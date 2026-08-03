@@ -18,7 +18,12 @@ import utm
 from hetrod_regions import (
     HETROD_LENIENT_MIN_HOLE_AREA_M2,
     HETROD_VALID_REGION_MARGIN_M,
+    HETROD_VALID_REGION_KEYS,
     HETROD_VALID_REGION_SCHEMA_VERSION,
+    PEDESTRIAN_CORE_REGION_SUBTYPES,
+    PEDESTRIAN_CROSSWALK_REGION_SUBTYPES,
+    SHARED_LENIENT_REGION_SUBTYPES,
+    VEHICLE_REGION_SUBTYPES,
     region_definition,
     valid_agent_types_for_osm_tags,
 )
@@ -476,10 +481,20 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
         return records
 
     region_only_geometries = {
-        "vehicle": [],
-        "cyclist": [],
-        "pedestrian": [],
+        key: [] for key in HETROD_VALID_REGION_KEYS
     }
+
+    def pedestrian_region_layer(subtype):
+        if subtype in PEDESTRIAN_CROSSWALK_REGION_SUBTYPES:
+            return "pedestrian_crosswalk"
+        if subtype in (
+            PEDESTRIAN_CORE_REGION_SUBTYPES
+            | SHARED_LENIENT_REGION_SUBTYPES
+        ):
+            return "pedestrian_core"
+        if subtype in VEHICLE_REGION_SUBTYPES:
+            return "pedestrian_road"
+        return None
 
     for rel in relations:
         if rel["tags"].get("type") != "multipolygon":
@@ -520,6 +535,11 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
                     )
             for agent_type in valid_for:
                 region_only_geometries[agent_type].extend(
+                    polygon_components(relation_geometry)
+                )
+            pedestrian_layer = pedestrian_region_layer(multipolygon_subtype)
+            if pedestrian_layer is not None:
+                region_only_geometries[pedestrian_layer].extend(
                     polygon_components(relation_geometry)
                 )
             continue
@@ -719,9 +739,7 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
 
     valid_regions = {
         **region_definition(),
-        "vehicle": [],
-        "cyclist": [],
-        "pedestrian": [],
+        **{key: [] for key in HETROD_VALID_REGION_KEYS},
     }
     region_geometries = {
         agent_type: list(geometries)
@@ -742,12 +760,40 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
                 region_geometries[agent_type].extend(
                     polygon_components(geometry)
                 )
-
-    for agent_type, geometries in region_geometries.items():
-        valid_regions[agent_type] = serialize_region_geometry(
-            geometries,
-            margin_m=HETROD_VALID_REGION_MARGIN_M[agent_type],
+        subtype = feature.get("hetrod_lanelet_subtype")
+        pedestrian_layer = (
+            "pedestrian_crosswalk"
+            if feature.get("type") == MetaDriveType.CROSSWALK
+            else pedestrian_region_layer(subtype)
         )
+        if pedestrian_layer is not None:
+            region_geometries[pedestrian_layer].extend(
+                polygon_components(geometry)
+            )
+
+    for region_key, geometries in region_geometries.items():
+        if region_key == "pedestrian":
+            continue
+        valid_regions[region_key] = serialize_region_geometry(
+            geometries,
+            margin_m=HETROD_VALID_REGION_MARGIN_M.get(region_key, 0.0),
+        )
+    pedestrian_compatibility_geometries = (
+        region_geometries["pedestrian_core"]
+        + region_geometries["pedestrian_crosswalk"]
+    )
+    valid_regions["pedestrian"] = serialize_region_geometry(
+        [
+            geometry.buffer(
+                HETROD_VALID_REGION_MARGIN_M[
+                    "pedestrian_crosswalk"
+                    if index >= len(region_geometries["pedestrian_core"])
+                    else "pedestrian_core"
+                ]
+            )
+            for index, geometry in enumerate(pedestrian_compatibility_geometries)
+        ]
+    )
 
     return map_features, (0, 0), valid_regions
 
@@ -1033,8 +1079,8 @@ def create_scenario_from_csv(
         first_i = int(np.where(sdc_track["valid"] > 0)[0][0])
         origin_xy = sdc_track["position"][first_i, :2]
 
-        for agent_type in ("vehicle", "cyclist", "pedestrian"):
-            records = sc[SD.METADATA]["hetrod_valid_regions"].get(agent_type, [])
+        for region_key in HETROD_VALID_REGION_KEYS:
+            records = sc[SD.METADATA]["hetrod_valid_regions"].get(region_key, [])
             for record in records:
                 record["exterior"] = np.asarray(
                     record["exterior"], dtype=np.float32
@@ -1070,8 +1116,8 @@ def create_scenario_from_csv(
         c, s = math.cos(-psi0), math.sin(-psi0)
         R = np.array([[c, -s], [s, c]], dtype=float)
 
-        for agent_type in ("vehicle", "cyclist", "pedestrian"):
-            records = sc[SD.METADATA]["hetrod_valid_regions"].get(agent_type, [])
+        for region_key in HETROD_VALID_REGION_KEYS:
+            records = sc[SD.METADATA]["hetrod_valid_regions"].get(region_key, [])
             for record in records:
                 exterior = np.asarray(record["exterior"], dtype=np.float32).copy()
                 exterior[:, :2] = (R @ exterior[:, :2].T).T
