@@ -15,6 +15,19 @@ from numpy.linalg import norm
 from scipy.interpolate import interp1d
 import utm
 
+from hetrod_regions import (
+    HETROD_LENIENT_MIN_HOLE_AREA_M2,
+    HETROD_VALID_REGION_MARGIN_M,
+    HETROD_VALID_REGION_KEYS,
+    HETROD_VALID_REGION_SCHEMA_VERSION,
+    PEDESTRIAN_CORE_REGION_SUBTYPES,
+    PEDESTRIAN_CROSSWALK_REGION_SUBTYPES,
+    SHARED_LENIENT_REGION_SUBTYPES,
+    VEHICLE_REGION_SUBTYPES,
+    region_definition,
+    valid_agent_types_for_osm_tags,
+)
+
 try:
     from metadrive.scenario import ScenarioDescription as SD
     from metadrive.type import MetaDriveType
@@ -417,30 +430,120 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
             if feature is not None:
                 map_features[way_id] = feature
 
+    def polygon_components(geometry):
+        if geometry.is_empty:
+            return []
+        if geometry.geom_type == "Polygon":
+            return [geometry]
+        if geometry.geom_type in {"MultiPolygon", "GeometryCollection"}:
+            polygons = []
+            for component in geometry.geoms:
+                polygons.extend(polygon_components(component))
+            return polygons
+        return []
+
+    def serialize_region_geometry(geometries, margin_m=0.0):
+        if not geometries:
+            return []
+        merged = unary_union(geometries)
+        if margin_m:
+            merged = merged.buffer(float(margin_m))
+        records = []
+        for polygon in polygon_components(merged):
+            preserved_interiors = [
+                interior
+                for interior in polygon.interiors
+                if Polygon(interior).area >= HETROD_LENIENT_MIN_HOLE_AREA_M2
+            ]
+            polygon = Polygon(
+                polygon.exterior.coords,
+                holes=[interior.coords for interior in preserved_interiors],
+            )
+            polygon = orient(polygon, sign=1.0)
+            records.append(
+                {
+                    "exterior": np.asarray(
+                        polygon.exterior.coords, dtype=np.float32
+                    ),
+                    "holes": [
+                        np.asarray(interior.coords, dtype=np.float32)
+                        for interior in polygon.interiors
+                    ],
+                }
+            )
+        records.sort(
+            key=lambda record: (
+                -Polygon(record["exterior"]).area,
+                float(record["exterior"][:, 0].min()),
+                float(record["exterior"][:, 1].min()),
+            )
+        )
+        return records
+
+    region_only_geometries = {
+        key: [] for key in HETROD_VALID_REGION_KEYS
+    }
+
+    def pedestrian_region_layer(subtype):
+        if subtype in PEDESTRIAN_CROSSWALK_REGION_SUBTYPES:
+            return "pedestrian_crosswalk"
+        if subtype in (
+            PEDESTRIAN_CORE_REGION_SUBTYPES
+            | SHARED_LENIENT_REGION_SUBTYPES
+        ):
+            return "pedestrian_core"
+        if subtype in VEHICLE_REGION_SUBTYPES:
+            return "pedestrian_road"
+        return None
+
     for rel in relations:
         if rel["tags"].get("type") != "multipolygon":
             continue
-        if rel["tags"].get("subtype") != "building":
+        multipolygon_subtype, valid_for, _ = valid_agent_types_for_osm_tags(
+            rel["tags"]
+        )
+        is_building = multipolygon_subtype == "building"
+        if not is_building and not valid_for:
             continue
 
         outer_lines = []
+        inner_lines = []
         for member in rel["members"]:
-            if member["type"] != "way" or member.get("role") != "outer":
+            if member["type"] != "way" or member.get("role") not in {"outer", "inner"}:
                 continue
             way = ways.get(member["ref"])
             if way is None:
                 continue
             coords = [nodes[node_id][:2] for node_id in way["nd_refs"] if node_id in nodes]
             if len(coords) >= 2:
-                outer_lines.append(LineString(coords))
+                target = outer_lines if member.get("role") == "outer" else inner_lines
+                target.append(LineString(coords))
         if not outer_lines:
             continue
 
-        building_polygons = list(polygonize(unary_union(outer_lines)))
-        building_polygons.sort(
+        relation_polygons = list(polygonize(unary_union(outer_lines)))
+        relation_polygons.sort(
             key=lambda polygon: (-polygon.area, polygon.bounds[0], polygon.bounds[1])
         )
-        for polygon_index, polygon in enumerate(building_polygons):
+        if not is_building:
+            relation_geometry = unary_union(relation_polygons)
+            if inner_lines:
+                inner_polygons = list(polygonize(unary_union(inner_lines)))
+                if inner_polygons:
+                    relation_geometry = relation_geometry.difference(
+                        unary_union(inner_polygons)
+                    )
+            for agent_type in valid_for:
+                region_only_geometries[agent_type].extend(
+                    polygon_components(relation_geometry)
+                )
+            pedestrian_layer = pedestrian_region_layer(multipolygon_subtype)
+            if pedestrian_layer is not None:
+                region_only_geometries[pedestrian_layer].extend(
+                    polygon_components(relation_geometry)
+                )
+            continue
+        for polygon_index, polygon in enumerate(relation_polygons):
             # The valid traffic region is outside a building. Clockwise exterior
             # rings put that exterior on the left side of the directed edge.
             polygon = orient(polygon, sign=-1.0)
@@ -528,10 +631,21 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
             lane_poly = lane_poly.buffer(0)
 
         speed_limit_kmh = parse_speed_limit_kmh(rel["tags"])
+        lanelet_subtype, valid_for, subtype_inference = (
+            valid_agent_types_for_osm_tags(rel["tags"])
+        )
         lane_id = f"{rel['id']}"
         map_features[lane_id] = {
             "type": MetaDriveType.LANE_SURFACE_STREET,
             "polyline": center.astype(np.float32),
+            # Keep standard ScenarioNet lane semantics for existing consumers,
+            # while retaining the complete lanelet surface for HetroD's
+            # type-specific valid-region evaluator.
+            "polygon": np.asarray(lane_poly.exterior.coords, dtype=np.float32),
+            "hetrod_lanelet_subtype": lanelet_subtype,
+            "hetrod_valid_for": list(valid_for),
+            "hetrod_subtype_inference": subtype_inference,
+            "hetrod_valid_region_schema_version": HETROD_VALID_REGION_SCHEMA_VERSION,
             "entry_lanes": [],
             "exit_lanes": [],
             "left_neighbor": [],
@@ -623,7 +737,65 @@ def parse_osm_map(osm_file, xUtmOrigin, yUtmOrigin):
         map_features[lane_id]["entry_lanes"] = entry_lanes
         map_features[lane_id]["exit_lanes"] = exit_lanes
 
-    return map_features, (0, 0)
+    valid_regions = {
+        **region_definition(),
+        **{key: [] for key in HETROD_VALID_REGION_KEYS},
+    }
+    region_geometries = {
+        agent_type: list(geometries)
+        for agent_type, geometries in region_only_geometries.items()
+    }
+    for feature in map_features.values():
+        polygon = feature.get("polygon")
+        if not isinstance(polygon, np.ndarray) or len(polygon) < 3:
+            continue
+        valid_for = list(feature.get("hetrod_valid_for", []))
+        if feature.get("type") == MetaDriveType.CROSSWALK:
+            valid_for.append("pedestrian")
+        for agent_type in set(valid_for):
+            if agent_type in region_geometries:
+                geometry = Polygon(np.asarray(polygon)[:, :2])
+                if not geometry.is_valid:
+                    geometry = geometry.buffer(0)
+                region_geometries[agent_type].extend(
+                    polygon_components(geometry)
+                )
+        subtype = feature.get("hetrod_lanelet_subtype")
+        pedestrian_layer = (
+            "pedestrian_crosswalk"
+            if feature.get("type") == MetaDriveType.CROSSWALK
+            else pedestrian_region_layer(subtype)
+        )
+        if pedestrian_layer is not None:
+            region_geometries[pedestrian_layer].extend(
+                polygon_components(geometry)
+            )
+
+    for region_key, geometries in region_geometries.items():
+        if region_key == "pedestrian":
+            continue
+        valid_regions[region_key] = serialize_region_geometry(
+            geometries,
+            margin_m=HETROD_VALID_REGION_MARGIN_M.get(region_key, 0.0),
+        )
+    pedestrian_compatibility_geometries = (
+        region_geometries["pedestrian_core"]
+        + region_geometries["pedestrian_crosswalk"]
+    )
+    valid_regions["pedestrian"] = serialize_region_geometry(
+        [
+            geometry.buffer(
+                HETROD_VALID_REGION_MARGIN_M[
+                    "pedestrian_crosswalk"
+                    if index >= len(region_geometries["pedestrian_core"])
+                    else "pedestrian_core"
+                ]
+            )
+            for index, geometry in enumerate(pedestrian_compatibility_geometries)
+        ]
+    )
+
+    return map_features, (0, 0), valid_regions
 
 
 def get_osm_map_for_location(loc_id, osm_file, xUtmOrigin, yUtmOrigin):
@@ -692,6 +864,7 @@ def create_scenario_from_csv(
     scenario_data,
     map_features,
     map_center,
+    valid_regions,
     scenario_id,
     dataset_version,
     xUtmOrigin,
@@ -709,6 +882,7 @@ def create_scenario_from_csv(
     scenario[SD.METADATA]["scenario_id"] = scenario_id
     scenario[SD.METADATA]["metadrive_processed"] = False
     scenario[SD.METADATA]["id"] = scenario_id
+    scenario[SD.METADATA]["hetrod_valid_regions"] = copy.deepcopy(valid_regions)
 
     scenario_map = copy.deepcopy(map_features)
     frames = list(sampled_frames)
@@ -881,6 +1055,7 @@ def create_scenario_from_csv(
     scenario[SD.METADATA]["objects_of_interest"] = []
     scenario[SD.METADATA]["source_file"] = source_file or "hetroD_tracks.csv"
     scenario[SD.METADATA]["track_length"] = num_frames
+    scenario[SD.METADATA]["hetrod_valid_region_definition"] = region_definition()
 
     scenario_variants = []
     for agent_id in [fallback_id]:
@@ -903,6 +1078,18 @@ def create_scenario_from_csv(
         sdc_track = sc[SD.TRACKS][sdc_id][SD.STATE]
         first_i = int(np.where(sdc_track["valid"] > 0)[0][0])
         origin_xy = sdc_track["position"][first_i, :2]
+
+        for region_key in HETROD_VALID_REGION_KEYS:
+            records = sc[SD.METADATA]["hetrod_valid_regions"].get(region_key, [])
+            for record in records:
+                record["exterior"] = np.asarray(
+                    record["exterior"], dtype=np.float32
+                ).copy()
+                record["exterior"][:, :2] -= origin_xy
+                for index, hole in enumerate(record.get("holes", [])):
+                    hole = np.asarray(hole, dtype=np.float32).copy()
+                    hole[:, :2] -= origin_xy
+                    record["holes"][index] = hole
 
         for feat in sc[SD.MAP_FEATURES].values():
             for k in ("polyline", "polygon"):
@@ -928,6 +1115,17 @@ def create_scenario_from_csv(
         psi0 = sdc_track["heading"][first_i]
         c, s = math.cos(-psi0), math.sin(-psi0)
         R = np.array([[c, -s], [s, c]], dtype=float)
+
+        for region_key in HETROD_VALID_REGION_KEYS:
+            records = sc[SD.METADATA]["hetrod_valid_regions"].get(region_key, [])
+            for record in records:
+                exterior = np.asarray(record["exterior"], dtype=np.float32).copy()
+                exterior[:, :2] = (R @ exterior[:, :2].T).T
+                record["exterior"] = exterior
+                for index, hole in enumerate(record.get("holes", [])):
+                    hole = np.asarray(hole, dtype=np.float32).copy()
+                    hole[:, :2] = (R @ hole[:, :2].T).T
+                    record["holes"][index] = hole
 
         for feat in sc[SD.MAP_FEATURES].values():
             for k in ("polyline", "polygon"):
@@ -1059,7 +1257,9 @@ def convert_prefix_to_scenarios(prefix, data_dir, maps_dir, dataset_name, datase
     if osm_file is None:
         raise FileNotFoundError(f"No OSM file found for locationId={loc_id}")
 
-    map_features, map_center = get_osm_map_for_location(loc_id, osm_file, xUtm, yUtm)
+    map_features, map_center, valid_regions = get_osm_map_for_location(
+        loc_id, osm_file, xUtm, yUtm
+    )
 
     entries = []
     for i, seg in enumerate(segments, start=1):
@@ -1068,6 +1268,7 @@ def convert_prefix_to_scenarios(prefix, data_dir, maps_dir, dataset_name, datase
             seg["rows"],
             map_features,
             map_center,
+            valid_regions,
             scenario_id,
             dataset_version,
             xUtm,
